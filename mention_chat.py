@@ -1,11 +1,13 @@
 """
 title: Regular Chat @Mention Speaker Tracker
 author: Custom
-version: 3.22.4
+version: 3.23.0
 description: End-to-end multi-agent room tracker for Open WebUI regular chats. Skips background helper tasks, prevents consecutive same-speaker turns from merging into self-echoing walls, handles multimodal list content blocks (MiniCPM-V), enforces strict user/assistant alternation, stabilizes system prompt length across turns to protect KV cache, and enforces a 1.16 repeat_penalty floor.
 """
 
-import re, time, inspect
+import re
+import time
+import inspect
 from typing import Optional, Any
 from pydantic import BaseModel, Field
 from open_webui.models.models import Models
@@ -40,6 +42,8 @@ class Filter:
             description="Allow the host agent to summon other agents into the room via @Name.",
         )
 
+    _MAX_TRACKED_CHATS = 200
+
     def __init__(self):
         self.valves = self.Valves()
         self._model_cache: dict[str, dict] = {}
@@ -58,15 +62,69 @@ class Filter:
         self._active_host: dict[str, str] = {}
         self._active_speaker: dict[str, str] = {}
         self._speaker_by_text: dict[str, dict[str, str]] = {}
-        self._turn_speakers: dict[str, list[str]] = {}
         self._last_turn_speaker: dict[str, str] = {}
         self._user_active_chat: dict[str, str] = {}
-        self._last_chat_key: str = ""
         self._other_speakers_map: dict[str, list[str]] = {}
         self._stream_buffers: dict[str, str] = {}
         self._stream_halted: set[str] = set()
         self._stream_footer_sent: dict[str, set[str]] = {}
         self._sys_cache: dict[tuple[str, str], str] = {}
+
+    def _prune_chat_caches(self) -> None:
+        if not (len(self._active_host) > self._MAX_TRACKED_CHATS):
+            return
+        oldest_key = next(iter(self._active_host))
+        for store in (
+            self._active_host,
+            self._room_guests,
+            self._dismissed_guests,
+            self._staged_speaker_queue,
+            self._processed_summons,
+            self._ever_entered,
+            self._announced_exits,
+            self._speaker_by_text,
+            self._last_turn_speaker,
+            self._pending_mismatch,
+            self._room_notice,
+            self._other_speakers_map,
+            self._stream_buffers,
+            self._stream_footer_sent,
+            self._active_speaker,
+        ):
+            store.pop(oldest_key, None)
+        for s in (
+            self._stream_prefixed,
+            self._standalone_notice_sent,
+            self._stream_halted,
+        ):
+            s.discard(oldest_key)
+        for k in [k for k in self._sys_cache if k[0] == oldest_key]:
+            self._sys_cache.pop(k, None)
+
+    def _strip_speaker_chrome(self, text: str, extra_speaker: str = "") -> str:
+        if not text:
+            return ""
+        sp_alt = rf"|{re.escape(extra_speaker)}" if extra_speaker else ""
+        cleaned = re.sub(
+            r"^(?:\s*\*\([^)]+(?:entered|left) the room[^)]*\)\*\s*)+",
+            "",
+            text,
+            count=1,
+        ).strip()
+        cleaned = re.sub(
+            rf"^\s*(?:\*\*[^*]+\*\*|\[[^\]]+\]|\([^)]+\s+said\){sp_alt})\s*:\s*",
+            "",
+            cleaned,
+            count=1,
+            flags=re.IGNORECASE,
+        ).strip()
+        cleaned = re.sub(
+            r"^(?:\s*\*\([^)]+(?:entered|left) the room[^)]*\)\*\s*)+",
+            "",
+            cleaned,
+            count=1,
+        ).strip()
+        return cleaned
 
     def _is_background_task(
         self, body: Optional[dict] = None, metadata: Optional[dict] = None
@@ -127,17 +185,14 @@ class Filter:
             key = str(cid)
             if uid:
                 self._user_active_chat[uid] = key
-            self._last_chat_key = key
             return key
         if uid and uid in self._user_active_chat:
             return self._user_active_chat[uid]
-        if self._last_chat_key:
-            return self._last_chat_key
         return str(uid or "default")
 
     async def _get_all_models(self) -> list:
         now = time.monotonic()
-        if self._all_models_cache and (now - self._all_models_ts) < 30.0:
+        if self._all_models_cache and 30.0 > (now - self._all_models_ts):
             return self._all_models_cache
         found = []
         seen_ids = set()
@@ -152,11 +207,13 @@ class Filter:
                         if mid and mid not in seen_ids:
                             seen_ids.add(mid)
                             found.append(item)
-                except Exception:
-                    pass
+                except Exception as e:
+                    if getattr(self.valves, "debug_logging", False):
+                        print(f"[MentionFilter] {fn_name} error: {e}")
         if found:
             self._all_models_cache = found
             self._all_models_ts = now
+            self._model_cache.clear()
         return found
 
     def _extract_model_params_and_system(self, m) -> tuple[dict, str]:
@@ -182,14 +239,19 @@ class Filter:
         val = (name_or_id or "").strip()
         if not val:
             return True
-        if ":" in val or "gguf" in val.lower() or "/" in val:
+        if "gguf" in val.lower():
             return True
         if isinstance(info, dict):
             mid = (info.get("id") or "").strip()
             base_id = (info.get("base_model_id") or "").strip()
             sys_txt = (info.get("system") or "").strip()
+            if not base_id and not sys_txt and (":" in mid or "/" in mid):
+                return True
             if mid and base_id and mid == base_id and not sys_txt:
                 return True
+            return False
+        if ":" in val or "/" in val:
+            return True
         return False
 
     async def _get_persona_models(self) -> list:
@@ -211,10 +273,15 @@ class Filter:
             if (
                 not base_id
                 and not has_sys
-                and (mid in base_ids_in_use or ":" in mid or "gguf" in mname.lower())
+                and (
+                    mid in base_ids_in_use
+                    or ":" in mid
+                    or "/" in mid
+                    or "gguf" in mname.lower()
+                )
             ):
                 continue
-            if self._is_raw_base_model(mname):
+            if not mname or "gguf" in mname.lower():
                 continue
             personas.append(m)
         return personas
@@ -229,6 +296,7 @@ class Filter:
                 "params": {},
                 "is_persona": False,
             }
+        await self._get_all_models()
         if model_id in self._model_cache:
             return self._model_cache[model_id]
         try:
@@ -249,8 +317,13 @@ class Filter:
                 params, sys_txt = self._extract_model_params_and_system(m)
                 base_id = getattr(m, "base_model_id", None) or ""
                 name_clean = (m.name or m.id).strip()
+                raw_check = {
+                    "id": m.id,
+                    "base_model_id": base_id,
+                    "system": sys_txt,
+                }
                 is_p = bool(base_id or sys_txt) and not self._is_raw_base_model(
-                    name_clean
+                    name_clean, raw_check
                 )
                 info = {
                     "id": m.id,
@@ -264,8 +337,9 @@ class Filter:
                 self._model_cache[m.id] = info
                 self._model_cache[name_clean.lower()] = info
                 return info
-        except Exception:
-            pass
+        except Exception as e:
+            if getattr(self.valves, "debug_logging", False):
+                print(f"[MentionFilter] _resolve_model_info error: {e}")
         fallback = {
             "id": model_id,
             "base_model_id": model_id,
@@ -277,7 +351,9 @@ class Filter:
         self._model_cache[model_id] = fallback
         return fallback
 
-    def _build_model_aliases(self, m) -> list[str]:
+    def _build_model_aliases(
+        self, m, unique_first_words: Optional[set[str]] = None
+    ) -> list[str]:
         m_id = (getattr(m, "id", None) or "").strip()
         m_name = (getattr(m, "name", None) or "").strip()
         aliases = []
@@ -288,7 +364,9 @@ class Filter:
         if m_id and not self._is_raw_base_model(m_id):
             aliases.append(m_id)
         if m_name and " " in m_name:
-            aliases.append(m_name.split()[0])
+            first_word = m_name.split()[0]
+            if unique_first_words is None or first_word.lower() in unique_first_words:
+                aliases.append(first_word)
         seen = set()
         out = []
         for a in aliases:
@@ -298,19 +376,29 @@ class Filter:
                 out.append(a)
         return out
 
+    def _get_unique_first_words(self, personas: list) -> set[str]:
+        counts: dict[str, int] = {}
+        for m in personas:
+            m_name = (getattr(m, "name", None) or "").strip()
+            if m_name and " " in m_name:
+                fw = m_name.split()[0].lower()
+                counts[fw] = counts.get(fw, 0) + 1
+        return {fw for fw, cnt in counts.items() if cnt == 1}
+
     async def _find_all_mentioned_models(
         self, text: str, exclude_name: str = ""
     ) -> list[dict]:
         if not text or "@" not in text:
             return []
         personas = await self._get_persona_models()
+        unique_fw = self._get_unique_first_words(personas)
         candidates: list[tuple[str, str]] = []
         excl_low = (exclude_name or "").strip().lower()
         for m in personas:
             m_name_low = (getattr(m, "name", None) or "").strip().lower()
             if excl_low and m_name_low == excl_low:
                 continue
-            for alias in self._build_model_aliases(m):
+            for alias in self._build_model_aliases(m, unique_fw):
                 candidates.append((alias, m.id))
         candidates.sort(key=lambda x: len(x[0]), reverse=True)
         matches: list[tuple[int, dict]] = []
@@ -338,9 +426,10 @@ class Filter:
         if not text or "@" not in text:
             return text or ""
         personas = await self._get_persona_models()
+        unique_fw = self._get_unique_first_words(personas)
         aliases: list[str] = []
         for m in personas:
-            aliases.extend(self._build_model_aliases(m))
+            aliases.extend(self._build_model_aliases(m, unique_fw))
         aliases.sort(key=len, reverse=True)
         cleaned = text
         for alias in aliases:
@@ -433,7 +522,7 @@ class Filter:
             offset = len(db_assts) - len(speakers_list)
             for idx, sp in enumerate(speakers_list):
                 db_idx = idx + offset
-                if db_idx < 0 or db_idx >= len(db_assts):
+                if 0 > db_idx or db_idx >= len(db_assts):
                     continue
                 if not sp or self._is_raw_base_model(sp):
                     continue
@@ -453,6 +542,7 @@ class Filter:
                             if inspect.isawaitable(res):
                                 await res
                     continue
+
                 if re.search(r"(?:^|\n)\s*\*\*[^*]+\*\*:\s*", raw_c):
                     continue
                 new_c = f"**{sp}**: {raw_c.lstrip()}"
@@ -469,27 +559,17 @@ class Filter:
                     res = upd_fn(chat_id, chat_data)
                     if inspect.isawaitable(res):
                         await res
-        except Exception:
-            pass
+        except Exception as e:
+            if getattr(self.valves, "debug_logging", False):
+                print(f"[MentionFilter] _persist_guest_speakers error: {e}")
 
     def _norm_text(self, text: str) -> str:
         cleaned = re.sub(
             r"<think>[\s\S]*?</think>", "", str(text or ""), flags=re.IGNORECASE
         )
+        cleaned = self._strip_speaker_chrome(cleaned)
         cleaned = re.sub(
-            r"^(?:\s*\*\([^)]+(?:entered|left) the room[^)]*\)\*\s*)+",
-            "",
-            cleaned,
-            count=1,
-        )
-        cleaned = re.sub(
-            r"^\s*(?:\*\*[^*]+\*\*|\[[^\]]+\]|\([^)]+\s+said\)|[A-Za-z0-9_.-]+)\s*:\s*",
-            "",
-            cleaned,
-            count=1,
-        )
-        cleaned = re.sub(
-            r"^(?:\s*\*\([^)]+(?:entered|left) the room[^)]*\)\*\s*)+",
+            r"^\s*[A-Za-z0-9_.-]+\s*:\s*",
             "",
             cleaned,
             count=1,
@@ -502,13 +582,15 @@ class Filter:
             return None
         names_pat = "|".join(valid)
         return re.compile(
+            rf"(?:"
             rf"(?:(?:\r?\n)+\s*|(?<=[.!?\"'”*])\s+)(?:"
-            rf"(?:\*\*|\*)?(?:{names_pat})(?::\s*(?:\*\*|\*)|(?:\*\*|\*)?\s*:)"
+            rf"(?:\*\*|\*)(?:{names_pat})(?::\s*(?:\*\*|\*)|(?:\*\*|\*)\s*:)"
             rf"|\[(?:{names_pat})\]\s*:"
             rf"|\((?:{names_pat})(?:\s+said)?\)\s*:"
-            rf"|(?:{names_pat})\s+(?:says|replies|asks|answers|chimes in|speaks|laughs|chuckles|grins|smiles|sighs|nods|leans|steps|walks|enters)\b[^.?!\n]{{0,60}}(?::|[,.\s]+[\"“'])"
             rf"|\*(?:{names_pat})\s+(?:walks in|enters|steps in|opens the door|smiles|laughs|nods|speaks|says|leans|grins|chuckles)[^*]*\*"
             rf"|\*\((?:{names_pat})\s+entered the room\)\*"
+            rf")"
+            rf"|(?:\r?\n)+\s*(?:{names_pat})\s+(?:says|replies|asks|answers|chimes in|speaks|laughs|chuckles|grins|smiles|sighs|nods|leans|steps|walks|enters)\b[^.?!\n]{{0,60}}(?::|[,.\s]+[\"“'])"
             rf")",
             flags=re.IGNORECASE,
         )
@@ -615,6 +697,8 @@ class Filter:
             if not isinstance(messages, list) or not messages:
                 return body
 
+            self._prune_chat_caches()
+
             u_dict = __user__ if isinstance(__user__, dict) else {}
             raw_uname = (
                 str(getattr(self.valves, "user_display_name", "") or "").strip()
@@ -627,7 +711,6 @@ class Filter:
                 if raw_uname and raw_uname.lower() not in ("user", "admin", "default")
                 else "User"
             )
-
             chat_key = self._get_chat_key(body, __user__, __metadata__)
             self._pending_mismatch.pop(chat_key, None)
             self._stream_prefixed.discard(chat_key)
@@ -666,6 +749,7 @@ class Filter:
             host_name = host_info["name"]
             host_low = host_name.strip().lower()
             current_info = host_info
+
             meta_model_id = ""
             if isinstance(__metadata__, dict) and isinstance(
                 __metadata__.get("model"), dict
@@ -720,7 +804,9 @@ class Filter:
                     r"(?:^|\s)[!/]leave\s+all(?=$|\s|[?!.])", last_text, re.IGNORECASE
                 )
             )
-            mentioned = await self._find_mentioned_model(last_text)
+            user_mentions = await self._find_all_mentioned_models(last_text)
+            mentioned = user_mentions[0] if user_mentions else None
+
             staged_queue = self._staged_speaker_queue.setdefault(chat_key, [])
             active_guests = self._room_guests.setdefault(chat_key, set())
             dismissed = self._dismissed_guests.setdefault(chat_key, set())
@@ -762,10 +848,32 @@ class Filter:
                     ]
                     leave_notice = f"{target_name} left the room."
                     room_banners.append(f"*({leave_notice})*")
+
             explicit_host_return = bool(
                 mentioned and mentioned["name"].strip().lower() == host_low
             )
             route_target = None if explicit_host_return else mentioned
+
+            if not is_leave_cmd and not is_who_cmd and len(user_mentions) > 1:
+                extra_ids = []
+                for extra_m in user_mentions[1:]:
+                    if (
+                        extra_m.get("is_persona")
+                        and extra_m["name"].strip().lower() != host_low
+                    ):
+                        ename = extra_m["name"]
+                        eid = extra_m["id"]
+                        dismissed.discard(ename)
+                        announced_exits.discard(ename)
+                        active_guests.add(ename)
+                        if ename not in ever_entered:
+                            ever_entered.add(ename)
+                            room_banners.append(f"*({ename} entered the room)*")
+                        if eid:
+                            staged_queue[:] = [x for x in staged_queue if x != eid]
+                            extra_ids.append(eid)
+                if extra_ids:
+                    staged_queue[:0] = extra_ids
 
             has_dropdown_guest = bool(
                 not explicit_host_return
@@ -810,6 +918,7 @@ class Filter:
                     and staged_info["name"].strip().lower() != host_low
                 ):
                     route_target = staged_info
+
             if (
                 not is_leave_cmd
                 and not is_who_cmd
@@ -869,6 +978,7 @@ class Filter:
                                 )
                         if isinstance(meta_container["model"].get("params"), dict):
                             meta_container["model"]["params"]["system"] = full_sys
+
             c_params = current_info.get("params") or {}
             for k in (
                 "temperature",
@@ -883,10 +993,11 @@ class Filter:
             ):
                 if c_params.get(k) is not None:
                     body[k] = c_params[k]
-            if float(body.get("repeat_penalty") or 1.0) < 1.16:
+            if 1.16 > float(body.get("repeat_penalty") or 1.0):
                 body["repeat_penalty"] = 1.16
             if body.get("repeat_last_n") is None:
                 body["repeat_last_n"] = 256
+
             window = max(6, int(getattr(self.valves, "history_window", 24)))
             non_sys = [
                 m
@@ -908,7 +1019,8 @@ class Filter:
                     == last_text.strip()
                 ):
                     prior_nodes = prior_nodes[:-1]
-                if len(non_sys) <= 2 and prior_nodes:
+
+                if not (len(non_sys) > 2) and prior_nodes:
                     hydrated = [
                         {
                             "role": n["role"],
@@ -918,6 +1030,7 @@ class Filter:
                         for n in prior_nodes[-window:]
                     ]
                     non_sys = hydrated + non_sys
+
                 if len(prior_nodes) > window:
                     older_slice = prior_nodes[:-window][-16:]
                     recap_bits = []
@@ -925,7 +1038,10 @@ class Filter:
                         orole = onode.get("role")
                         ocont = self._extract_text(onode.get("content")).strip()
                         ocont = re.sub(
-                            r"<think>[\s\S]*?</think>", "", ocont, flags=re.IGNORECASE
+                            r"\x3cthink\x3e[\s\S]*?\x3c/think\x3e",
+                            "",
+                            ocont,
+                            flags=re.IGNORECASE,
                         ).strip()
                         if not ocont:
                             continue
@@ -983,7 +1099,6 @@ class Filter:
             if prev_sys and len(sys_with_recap) - len(prev_sys) > 1600 and older_recap:
                 sys_with_recap = "\n\n".join(p for p in (full_sys, cast_block) if p)
             self._sys_cache[sys_cache_key] = sys_with_recap
-
             messages[:] = [{"role": "system", "content": sys_with_recap}] + non_sys
             smap = self._speaker_by_text.setdefault(chat_key, {})
             prev_turn_sp = self._last_turn_speaker.get(chat_key, "")
@@ -1052,6 +1167,7 @@ class Filter:
                     ):
                         dismissed.discard(clean_en)
                         announced_exits.discard(clean_en)
+
             newly_summoned: set[str] = set()
             processed_sum = self._processed_summons.setdefault(chat_key, set())
             asst_texts = [
@@ -1147,37 +1263,36 @@ class Filter:
                                 )
                                 leave_notice = msg_ex
                                 room_banners.append(f"*({msg_ex})*")
-                else:
-                    if (
-                        last_asst_sp.strip().lower() == host_low
-                        and getattr(self.valves, "allow_host_summon", True)
-                        and last_asst_key
-                        and last_asst_key not in processed_sum
-                    ):
-                        processed_sum.add(last_asst_key)
-                        recent_summons = await self._find_all_mentioned_models(
-                            last_asst_text, exclude_name=last_asst_sp
-                        )
-                        for recent_summon in recent_summons:
+                elif (
+                    last_asst_sp.strip().lower() == host_low
+                    and getattr(self.valves, "allow_host_summon", True)
+                    and last_asst_key
+                    and last_asst_key not in processed_sum
+                ):
+                    processed_sum.add(last_asst_key)
+                    recent_summons = await self._find_all_mentioned_models(
+                        last_asst_text, exclude_name=last_asst_sp
+                    )
+                    for recent_summon in recent_summons:
+                        if (
+                            recent_summon.get("is_persona")
+                            and recent_summon["name"].strip().lower() != host_low
+                        ):
+                            sname = recent_summon["name"]
+                            sid = recent_summon["id"]
+                            dismissed.discard(sname)
+                            announced_exits.discard(sname)
+                            active_guests.add(sname)
+                            newly_summoned.add(sname)
                             if (
-                                recent_summon.get("is_persona")
-                                and recent_summon["name"].strip().lower() != host_low
+                                sid
+                                and sid not in staged_queue
+                                and sname != current_name
                             ):
-                                sname = recent_summon["name"]
-                                sid = recent_summon["id"]
-                                dismissed.discard(sname)
-                                announced_exits.discard(sname)
-                                active_guests.add(sname)
-                                newly_summoned.add(sname)
-                                if (
-                                    sid
-                                    and sid not in staged_queue
-                                    and sname != current_name
-                                ):
-                                    staged_queue.append(sid)
-                                if sname not in ever_entered:
-                                    ever_entered.add(sname)
-                                    room_banners.append(f"*({sname} entered the room)*")
+                                staged_queue.append(sid)
+                            if sname not in ever_entered:
+                                ever_entered.add(sname)
+                                room_banners.append(f"*({sname} entered the room)*")
 
             for sp in asst_speakers[-timeout_turns:]:
                 if (
@@ -1188,7 +1303,6 @@ class Filter:
                 ):
                     active_guests.add(sp)
                     ever_entered.add(sp)
-
             recent_window_set = set(asst_speakers[-timeout_turns:]) | newly_summoned
             if current_name and current_name.strip().lower() != host_low:
                 recent_window_set.add(current_name)
@@ -1225,6 +1339,7 @@ class Filter:
                             flags=re.IGNORECASE,
                         )
                         self._set_text(msg, re.sub(r" {2,}", " ", c).strip())
+
             cleaned_user_text = await self._strip_all_mentions(last_text)
             cleaned_user_text = re.sub(
                 r"(?:^|\s)[!/](?:who|leave(?:\s+all)?)(?=$|\s|[?!.])",
@@ -1346,7 +1461,7 @@ class Filter:
                         }
                     )
                     avail_str = ", ".join(avail) if avail else "other agents"
-                    sample_avail = avail[0] if avail else "Mike"
+                    sample_avail = avail[0] if avail else "AgentName"
                     leave_1on1 = (
                         f"Room update: {leave_notice} You are now back in private 1-on-1 mode with {user_label} alone. "
                         if leave_notice
@@ -1365,14 +1480,13 @@ class Filter:
             all_known_speakers = {
                 s for s in asst_speakers if s and not self._is_raw_base_model(s)
             } | present_speakers
-            if len(present_speakers) <= 1 and len(all_known_speakers) <= 1:
+            if not (len(present_speakers) > 1) and not (len(all_known_speakers) > 1):
                 self._other_speakers_map.pop(chat_key, None)
                 messages[:] = self._merge_adjacent_roles(messages)
                 await _append_1on1_user_note()
                 _emit_inlet_debug("1on1_early", asst_speakers)
                 return body
 
-            has_own_history = False
             rebuilt_messages = (
                 [dict(messages[0])]
                 if (
@@ -1402,30 +1516,16 @@ class Filter:
                     rebuilt_messages.append(copied)
                     continue
 
+                has_valid_sp = asst_idx in range(len(asst_speakers)) and bool(
+                    asst_speakers[asst_idx]
+                )
                 speaker = (
                     asst_speakers[asst_idx]
-                    if not (asst_idx >= len(asst_speakers)) and asst_speakers[asst_idx]
+                    if has_valid_sp
                     else current_name or "Assistant"
                 )
                 asst_idx += 1
-                cleaned = re.sub(
-                    r"^(?:\s*\*\([^)]+(?:entered|left) the room[^)]*\)\*\s*)+",
-                    "",
-                    content_str,
-                    count=1,
-                ).strip()
-                cleaned = re.sub(
-                    r"^\s*(?:\*\*[^*]+\*\*|\[[^\]]+\]|\([^)]+\s+said\))\s*:\s*",
-                    "",
-                    cleaned,
-                    count=1,
-                ).strip()
-                cleaned = re.sub(
-                    r"^(?:\s*\*\([^)]+(?:entered|left) the room[^)]*\)\*\s*)+",
-                    "",
-                    cleaned,
-                    count=1,
-                ).strip()
+                cleaned = self._strip_speaker_chrome(content_str)
 
                 if speaker.strip().lower() == current_name.strip().lower():
                     if (
@@ -1438,7 +1538,6 @@ class Filter:
                                 "content": f"[{user_label}]: (continues watching)",
                             }
                         )
-                    has_own_history = True
                     rebuilt_messages.append({"role": "assistant", "content": cleaned})
                 else:
                     rebuilt_messages.append(
@@ -1512,7 +1611,7 @@ class Filter:
             merged_messages = self._merge_adjacent_roles(spaced_messages)
 
             if (
-                len(merged_messages) >= 2
+                len(merged_messages) > 1
                 and merged_messages[0].get("role") == "system"
                 and merged_messages[1].get("role") == "assistant"
             ):
@@ -1552,23 +1651,11 @@ class Filter:
                     notice = self._room_notice.get(chat_key, "")
                     speaker = self._pending_mismatch.get(chat_key, "")
                     others = self._other_speakers_map.get(chat_key, [])
-                    if not speaker and not notice and not others:
-                        if len(self._room_notice) == 1:
-                            chat_key, notice = next(iter(self._room_notice.items()))
-                        elif len(self._pending_mismatch) == 1:
-                            chat_key, speaker = next(
-                                iter(self._pending_mismatch.items())
-                            )
-                        elif len(self._other_speakers_map) == 1:
-                            chat_key, others = next(
-                                iter(self._other_speakers_map.items())
-                            )
 
                     if chat_key in self._standalone_notice_sent:
                         if isinstance(delta.get("content"), str):
                             delta["content"] = ""
                         return event
-
                     if chat_key not in self._stream_prefixed:
                         if notice and not notice.endswith("\n\n"):
                             self._stream_prefixed.add(chat_key)
@@ -1614,7 +1701,7 @@ class Filter:
                             pat = self._puppet_regex(cut_names)
                             if pat:
                                 m_cut = pat.search(new_buf)
-                                if m_cut and m_cut.start() >= 10:
+                                if m_cut and m_cut.start() > 9:
                                     self._stream_halted.add(chat_key)
                                     allowed_tail = max(0, m_cut.start() - len(prev_buf))
                                     delta["content"] = delta["content"][:allowed_tail]
@@ -1690,10 +1777,7 @@ class Filter:
             speaker = self._pending_mismatch.pop(chat_key, "")
             notice = self._room_notice.pop(chat_key, "")
             others = self._other_speakers_map.pop(chat_key, [])
-            if not notice and len(self._room_notice) == 1:
-                _, notice = self._room_notice.popitem()
-            if not speaker and len(self._pending_mismatch) == 1:
-                _, speaker = self._pending_mismatch.popitem()
+
             locked_host_id = self._active_host.get(chat_key, "")
             host_info = (
                 await self._resolve_model_info(locked_host_id)
@@ -1709,7 +1793,6 @@ class Filter:
             self._stream_buffers.pop(chat_key, None)
             self._stream_halted.discard(chat_key)
             self._stream_footer_sent.pop(chat_key, None)
-
             messages = body.get("messages")
             if (
                 isinstance(messages, list)
@@ -1722,26 +1805,7 @@ class Filter:
                     if notice and not notice.endswith("\n\n"):
                         self._set_text(messages[-1], notice)
                     else:
-                        sp_alt = rf"|{re.escape(speaker)}" if speaker else ""
-                        cleaned = re.sub(
-                            r"^(?:\s*\*\([^)]+(?:entered|left) the room[^)]*\)\*\s*)+",
-                            "",
-                            content,
-                            count=1,
-                        ).strip()
-                        cleaned = re.sub(
-                            rf"^\s*(?:\*\*[^*]+\*\*|\[[^\]]+\]|\([^)]+\s+said\){sp_alt})\s*:\s*",
-                            "",
-                            cleaned,
-                            count=1,
-                            flags=re.IGNORECASE,
-                        ).strip()
-                        cleaned = re.sub(
-                            r"^(?:\s*\*\([^)]+(?:entered|left) the room[^)]*\)\*\s*)+",
-                            "",
-                            cleaned,
-                            count=1,
-                        ).strip()
+                        cleaned = self._strip_speaker_chrome(content, speaker)
                         all_persona_names = [
                             (getattr(m, "name", None) or "").strip()
                             for m in (await self._get_persona_models())
