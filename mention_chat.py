@@ -1,8 +1,8 @@
 """
 title: Regular Chat @Mention Speaker Tracker
 author: Custom
-version: 3.24.0
-description: End-to-end multi-agent room tracker for Open WebUI regular chats. Skips background helper tasks, prevents consecutive same-speaker turns from merging into self-echoing walls, handles multimodal list content blocks (MiniCPM-V), enforces strict user/assistant alternation, stabilizes system prompt length across turns to protect KV cache, and enforces a 1.16 repeat_penalty floor.
+version: 3.25.0
+description: End-to-end multi-agent room tracker for Open WebUI regular chats. Leaves 1-on-1 chats 100% untouched when allow_host_summon is off until @mention, /who, or !leave is used; skips background helper tasks, handles multimodal list content blocks (MiniCPM-V), enforces strict user/assistant alternation, stabilizes system prompt length across turns to protect KV cache, and enforces a 1.16 repeat_penalty floor.
 """
 
 import re
@@ -39,7 +39,7 @@ class Filter:
         )
         allow_host_summon: bool = Field(
             default=True,
-            description="Allow the host agent to summon other agents into the room via @Name.",
+            description="Allow the host agent to summon other agents into the room via @Name. When OFF, pure 1-on-1 chats pass through 100% untouched until @mention, /who, or !leave is used.",
         )
 
     _MAX_TRACKED_CHATS = 200
@@ -69,6 +69,7 @@ class Filter:
         self._stream_halted: set[str] = set()
         self._stream_footer_sent: dict[str, set[str]] = {}
         self._sys_cache: dict[tuple[str, str], str] = {}
+        self._passthrough_chats: set[str] = set()
 
     def _prune_chat_caches(self) -> None:
         if not (len(self._active_host) > self._MAX_TRACKED_CHATS):
@@ -96,6 +97,7 @@ class Filter:
             self._stream_prefixed,
             self._standalone_notice_sent,
             self._stream_halted,
+            self._passthrough_chats,
         ):
             s.discard(oldest_key)
         for k in [k for k in self._sys_cache if k[0] == oldest_key]:
@@ -729,12 +731,31 @@ class Filter:
             self._stream_buffers.pop(chat_key, None)
             self._stream_halted.discard(chat_key)
             self._stream_footer_sent.pop(chat_key, None)
-            body.pop("max_tokens", None)
-            body.pop("stop", None)
-            if isinstance(body.get("options"), dict):
-                body["options"].pop("num_predict", None)
-                body["options"].pop("stop", None)
-                body["options"].pop("system", None)
+            self._passthrough_chats.discard(chat_key)
+
+            last_user = next(
+                (
+                    m
+                    for m in reversed(messages)
+                    if isinstance(m, dict) and m.get("role") == "user"
+                ),
+                None,
+            )
+            last_text = (
+                self._extract_text(last_user.get("content")) if last_user else ""
+            )
+
+            is_who_cmd = bool(
+                re.search(r"(?:^|\s)[!/]who(?=$|\s|[?!.])", last_text, re.IGNORECASE)
+            )
+            is_leave_cmd = bool(
+                re.search(r"(?:^|\s)[!/]leave(?=$|\s|[?!.])", last_text, re.IGNORECASE)
+            )
+            is_leave_all = bool(
+                re.search(
+                    r"(?:^|\s)[!/]leave\s+all(?=$|\s|[?!.])", last_text, re.IGNORECASE
+                )
+            )
 
             db_nodes, hist_map, raw_chat_id, chat_data = await self._load_db_thread(
                 body, __metadata__
@@ -791,29 +812,6 @@ class Filter:
             if not incoming_info.get("is_persona"):
                 incoming_info = host_info
 
-            last_user = next(
-                (
-                    m
-                    for m in reversed(messages)
-                    if isinstance(m, dict) and m.get("role") == "user"
-                ),
-                None,
-            )
-            last_text = (
-                self._extract_text(last_user.get("content")) if last_user else ""
-            )
-
-            is_who_cmd = bool(
-                re.search(r"(?:^|\s)[!/]who(?=$|\s|[?!.])", last_text, re.IGNORECASE)
-            )
-            is_leave_cmd = bool(
-                re.search(r"(?:^|\s)[!/]leave(?=$|\s|[?!.])", last_text, re.IGNORECASE)
-            )
-            is_leave_all = bool(
-                re.search(
-                    r"(?:^|\s)[!/]leave\s+all(?=$|\s|[?!.])", last_text, re.IGNORECASE
-                )
-            )
             user_mentions = await self._find_all_mentioned_models(last_text)
             mentioned = user_mentions[0] if user_mentions else None
 
@@ -827,6 +825,40 @@ class Filter:
                 if not g or g.strip().lower() == host_low or self._is_raw_base_model(g):
                     active_guests.discard(g)
                     ever_entered.discard(g)
+
+            if (
+                not getattr(self.valves, "allow_host_summon", True)
+                and not active_guests
+                and not staged_queue
+                and not user_mentions
+                and not is_who_cmd
+                and not is_leave_cmd
+                and incoming_info.get("name", "").strip().lower() == host_low
+            ):
+                smap_check = self._speaker_by_text.get(chat_key, {})
+                prior_speakers = await self._get_assistant_speakers(
+                    messages, db_nodes, hist_map, smap_check, host_name
+                )
+                has_prior_guest = any(
+                    sp
+                    and sp.strip().lower() != host_low
+                    and not self._is_raw_base_model(sp)
+                    for sp in prior_speakers
+                )
+                if not has_prior_guest:
+                    self._passthrough_chats.add(chat_key)
+                    if getattr(self.valves, "debug_logging", False):
+                        print(
+                            f"[DEBUG_INLET] mode=1on1_passthrough chat={chat_key[:12]} host={host_name}"
+                        )
+                    return body
+
+            body.pop("max_tokens", None)
+            body.pop("stop", None)
+            if isinstance(body.get("options"), dict):
+                body["options"].pop("num_predict", None)
+                body["options"].pop("stop", None)
+                body["options"].pop("system", None)
 
             room_banners: list[str] = []
             leave_notice = ""
@@ -1658,6 +1690,9 @@ class Filter:
         try:
             if not isinstance(event, dict):
                 return event
+            chat_key = self._get_chat_key(None, __user__, __metadata__)
+            if chat_key in self._passthrough_chats:
+                return event
             choices = event.get("choices")
             if isinstance(choices, list) and choices:
                 choice0 = choices[0]
@@ -1666,7 +1701,6 @@ class Filter:
                     choice0.get("finish_reason") if isinstance(choice0, dict) else None
                 )
                 if isinstance(delta, dict):
-                    chat_key = self._get_chat_key(None, __user__, __metadata__)
                     notice = self._room_notice.get(chat_key, "")
                     speaker = self._pending_mismatch.get(chat_key, "")
                     others = self._other_speakers_map.get(chat_key, [])
@@ -1794,6 +1828,9 @@ class Filter:
             return body
         try:
             chat_key = self._get_chat_key(body, __user__, __metadata__)
+            if chat_key in self._passthrough_chats:
+                self._passthrough_chats.discard(chat_key)
+                return body
             speaker = self._pending_mismatch.pop(chat_key, "")
             notice = self._room_notice.pop(chat_key, "")
             others = self._other_speakers_map.pop(chat_key, [])
