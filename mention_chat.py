@@ -1,7 +1,7 @@
 """
 title: Regular Chat @Mention Speaker Tracker
 author: Custom
-version: 3.23.0
+version: 3.24.0
 description: End-to-end multi-agent room tracker for Open WebUI regular chats. Skips background helper tasks, prevents consecutive same-speaker turns from merging into self-echoing walls, handles multimodal list content blocks (MiniCPM-V), enforces strict user/assistant alternation, stabilizes system prompt length across turns to protect KV cache, and enforces a 1.16 repeat_penalty floor.
 """
 
@@ -179,7 +179,13 @@ class Filter:
         b = body if isinstance(body, dict) else {}
         b_meta = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
         u = user if isinstance(user, dict) else {}
-        cid = meta.get("chat_id") or b.get("chat_id") or b_meta.get("chat_id") or ""
+        cid = (
+            meta.get("chat_id")
+            or b.get("chat_id")
+            or b_meta.get("chat_id")
+            or b.get("id")
+            or ""
+        )
         uid = str(u.get("id") or "")
         if cid:
             key = str(cid)
@@ -188,6 +194,8 @@ class Filter:
             return key
         if uid and uid in self._user_active_chat:
             return self._user_active_chat[uid]
+        if len(self._active_host) == 1:
+            return next(iter(self._active_host))
         return str(uid or "default")
 
     async def _get_all_models(self) -> list:
@@ -542,7 +550,6 @@ class Filter:
                             if inspect.isawaitable(res):
                                 await res
                     continue
-
                 if re.search(r"(?:^|\n)\s*\*\*[^*]+\*\*:\s*", raw_c):
                     continue
                 new_c = f"**{sp}**: {raw_c.lstrip()}"
@@ -565,7 +572,10 @@ class Filter:
 
     def _norm_text(self, text: str) -> str:
         cleaned = re.sub(
-            r"<think>[\s\S]*?</think>", "", str(text or ""), flags=re.IGNORECASE
+            r"\x3cthink\x3e[\s\S]*?\x3c/think\x3e",
+            "",
+            str(text or ""),
+            flags=re.IGNORECASE,
         )
         cleaned = self._strip_speaker_chrome(cleaned)
         cleaned = re.sub(
@@ -848,7 +858,6 @@ class Filter:
                     ]
                     leave_notice = f"{target_name} left the room."
                     room_banners.append(f"*({leave_notice})*")
-
             explicit_host_return = bool(
                 mentioned and mentioned["name"].strip().lower() == host_low
             )
@@ -858,7 +867,8 @@ class Filter:
                 extra_ids = []
                 for extra_m in user_mentions[1:]:
                     if (
-                        extra_m.get("is_persona")
+                        extra_m.get("name")
+                        and not self._is_raw_base_model(extra_m["name"], extra_m)
                         and extra_m["name"].strip().lower() != host_low
                     ):
                         ename = extra_m["name"]
@@ -914,7 +924,8 @@ class Filter:
                 staged_info = await self._resolve_model_info(next_staged_id)
                 if (
                     staged_info
-                    and staged_info.get("is_persona")
+                    and staged_info.get("name")
+                    and not self._is_raw_base_model(staged_info["name"], staged_info)
                     and staged_info["name"].strip().lower() != host_low
                 ):
                     route_target = staged_info
@@ -923,7 +934,8 @@ class Filter:
                 not is_leave_cmd
                 and not is_who_cmd
                 and route_target
-                and route_target.get("is_persona")
+                and route_target.get("name")
+                and not self._is_raw_base_model(route_target["name"], route_target)
                 and route_target["name"].strip().lower() != host_low
             ):
                 current_info = route_target
@@ -997,7 +1009,6 @@ class Filter:
                 body["repeat_penalty"] = 1.16
             if body.get("repeat_last_n") is None:
                 body["repeat_last_n"] = 256
-
             window = max(6, int(getattr(self.valves, "history_window", 24)))
             non_sys = [
                 m
@@ -1099,6 +1110,7 @@ class Filter:
             if prev_sys and len(sys_with_recap) - len(prev_sys) > 1600 and older_recap:
                 sys_with_recap = "\n\n".join(p for p in (full_sys, cast_block) if p)
             self._sys_cache[sys_cache_key] = sys_with_recap
+
             messages[:] = [{"role": "system", "content": sys_with_recap}] + non_sys
             smap = self._speaker_by_text.setdefault(chat_key, {})
             prev_turn_sp = self._last_turn_speaker.get(chat_key, "")
@@ -1202,9 +1214,9 @@ class Filter:
                     and last_asst_key not in processed_sum
                 ):
                     processed_sum.add(last_asst_key)
-                    if last_asst_sp.strip().lower() == host_low and getattr(
-                        self.valves, "allow_host_auto_leave", True
-                    ):
+                    if (
+                        not host_low or last_asst_sp.strip().lower() == host_low
+                    ) and getattr(self.valves, "allow_host_auto_leave", True):
                         if re.search(
                             r"[!/]leave\s+all\b", last_asst_text, re.IGNORECASE
                         ):
@@ -1231,13 +1243,17 @@ class Filter:
                                 room_banners.append(f"*({msg_ex})*")
                         else:
                             m_leaves = await self._find_all_mentioned_models(
-                                last_asst_text, exclude_name=host_name
+                                last_asst_text, exclude_name=last_asst_sp or host_name
                             )
                             removed_host_list = []
                             for m_leave in m_leaves:
                                 if (
-                                    m_leave.get("is_persona")
-                                    and m_leave["name"].strip().lower() != host_low
+                                    m_leave.get("name")
+                                    and not self._is_raw_base_model(
+                                        m_leave["name"], m_leave
+                                    )
+                                    and m_leave["name"].strip().lower()
+                                    != (host_low or last_asst_sp.strip().lower())
                                     and m_leave["name"].strip().lower()
                                     != current_name.strip().lower()
                                 ):
@@ -1264,7 +1280,7 @@ class Filter:
                                 leave_notice = msg_ex
                                 room_banners.append(f"*({msg_ex})*")
                 elif (
-                    last_asst_sp.strip().lower() == host_low
+                    (not host_low or last_asst_sp.strip().lower() == host_low)
                     and getattr(self.valves, "allow_host_summon", True)
                     and last_asst_key
                     and last_asst_key not in processed_sum
@@ -1275,8 +1291,12 @@ class Filter:
                     )
                     for recent_summon in recent_summons:
                         if (
-                            recent_summon.get("is_persona")
-                            and recent_summon["name"].strip().lower() != host_low
+                            recent_summon.get("name")
+                            and not self._is_raw_base_model(
+                                recent_summon["name"], recent_summon
+                            )
+                            and recent_summon["name"].strip().lower()
+                            != (host_low or last_asst_sp.strip().lower())
                         ):
                             sname = recent_summon["name"]
                             sid = recent_summon["id"]
@@ -1293,7 +1313,6 @@ class Filter:
                             if sname not in ever_entered:
                                 ever_entered.add(sname)
                                 room_banners.append(f"*({sname} entered the room)*")
-
             for sp in asst_speakers[-timeout_turns:]:
                 if (
                     sp
@@ -1303,6 +1322,7 @@ class Filter:
                 ):
                     active_guests.add(sp)
                     ever_entered.add(sp)
+
             recent_window_set = set(asst_speakers[-timeout_turns:]) | newly_summoned
             if current_name and current_name.strip().lower() != host_low:
                 recent_window_set.add(current_name)
@@ -1486,7 +1506,6 @@ class Filter:
                 await _append_1on1_user_note()
                 _emit_inlet_debug("1on1_early", asst_speakers)
                 return body
-
             rebuilt_messages = (
                 [dict(messages[0])]
                 if (
@@ -1723,24 +1742,25 @@ class Filter:
                             self._active_speaker.get(chat_key, host_name) or ""
                         ).strip()
                         if (
-                            host_name
-                            and active_sp.lower() == host_name.lower()
-                            and "@" in self._stream_buffers.get(chat_key, "")
-                        ):
+                            not host_name or active_sp.lower() == host_name.lower()
+                        ) and "@" in self._stream_buffers.get(chat_key, ""):
                             buf_now = self._stream_buffers.get(chat_key, "")
                             ever_ent = self._ever_entered.setdefault(chat_key, set())
                             footer_sent = self._stream_footer_sent.setdefault(
                                 chat_key, set()
                             )
                             summoned = await self._find_all_mentioned_models(
-                                buf_now, exclude_name=host_name
+                                buf_now, exclude_name=active_sp or host_name
                             )
                             footer_notes = []
                             for s_info in summoned:
                                 if (
-                                    s_info.get("is_persona")
+                                    s_info.get("name")
+                                    and not self._is_raw_base_model(
+                                        s_info["name"], s_info
+                                    )
                                     and s_info["name"].strip().lower()
-                                    != host_name.lower()
+                                    != (host_name or active_sp).lower()
                                 ):
                                     gname = s_info["name"]
                                     if (
@@ -1854,9 +1874,9 @@ class Filter:
                         if re.search(
                             r"(?:^|[\s`*_(])[!/]leave\b", cleaned, re.IGNORECASE
                         ):
-                            if active_sp.strip().lower() == host_low and getattr(
-                                self.valves, "allow_host_auto_leave", True
-                            ):
+                            if (
+                                not host_low or active_sp.strip().lower() == host_low
+                            ) and getattr(self.valves, "allow_host_auto_leave", True):
                                 removed = []
                                 if re.search(
                                     r"[!/]leave\s+all\b", cleaned, re.IGNORECASE
@@ -1869,13 +1889,16 @@ class Filter:
                                     staged_queue.clear()
                                 else:
                                     m_leaves = await self._find_all_mentioned_models(
-                                        cleaned, exclude_name=host_name
+                                        cleaned, exclude_name=active_sp or host_name
                                     )
                                     for m_target in m_leaves:
                                         if (
-                                            m_target.get("is_persona")
+                                            m_target.get("name")
+                                            and not self._is_raw_base_model(
+                                                m_target["name"], m_target
+                                            )
                                             and m_target["name"].strip().lower()
-                                            != host_low
+                                            != (host_low or active_sp.strip().lower())
                                             and m_target["name"] in active_guests
                                         ):
                                             tname = m_target["name"]
@@ -1898,19 +1921,23 @@ class Filter:
                                     room_event_note += f"\n\n*({', '.join(removed)} left the room — Mode: {mode_label})*"
                             cleaned = leave_cmd_pat.sub(" ", cleaned).strip()
 
-                        if active_sp.strip().lower() == host_low and getattr(
-                            self.valves, "allow_host_summon", True
-                        ):
+                        if (
+                            not host_low or active_sp.strip().lower() == host_low
+                        ) and getattr(self.valves, "allow_host_summon", True):
                             cleaned_key = self._norm_text(cleaned)
                             if cleaned_key:
                                 processed_sum.add(cleaned_key)
                             summoned_list = await self._find_all_mentioned_models(
-                                cleaned, exclude_name=active_sp
+                                cleaned, exclude_name=active_sp or host_name
                             )
                             for summoned in summoned_list:
                                 if (
-                                    summoned.get("is_persona")
-                                    and summoned["name"].strip().lower() != host_low
+                                    summoned.get("name")
+                                    and not self._is_raw_base_model(
+                                        summoned["name"], summoned
+                                    )
+                                    and summoned["name"].strip().lower()
+                                    != (host_low or active_sp.strip().lower())
                                 ):
                                     guest_name = summoned["name"]
                                     guest_id = summoned["id"]
