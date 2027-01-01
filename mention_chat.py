@@ -1,8 +1,8 @@
 """
 title: Regular Chat @Mention Speaker Tracker
 author: Custom
-version: 3.33.0
-description: End-to-end multi-agent room tracker for Open WebUI regular chats. Leaves 1-on-1 chats 100% untouched when allow_host_summon is off until @mention, /who, or !leave is used; skips background helper tasks, handles multimodal list content blocks (MiniCPM-V), enforces strict user/assistant alternation, honors UI dropdown switches back to the host, stabilizes system prompt length across turns to protect KV cache, and enforces a 1.16 repeat_penalty floor.
+version: 3.34.0
+description: End-to-end multi-agent room tracker for Open WebUI regular chats. Leaves 1-on-1 chats 100% untouched when allow_host_summon is off until @mention, /who, or !leave is used (while locking the initial host on Turn 1); skips background helper tasks, handles multimodal list content blocks (MiniCPM-V), enforces strict user/assistant alternation, honors UI dropdown switches back to the host, stabilizes system prompt length across turns to protect KV cache, and enforces a 1.16 repeat_penalty floor.
 """
 
 import re
@@ -78,6 +78,7 @@ class Filter:
         self._stream_buffers: dict[str, str] = {}
         self._stream_halted: set[str] = set()
         self._stream_footer_sent: dict[str, set[str]] = {}
+        self._passthrough_chats: set[str] = set()
 
     def _prune_chat_caches(self) -> None:
         if not (len(self._active_host) > self._MAX_TRACKED_CHATS):
@@ -106,6 +107,7 @@ class Filter:
             self._stream_prefixed,
             self._standalone_notice_sent,
             self._stream_halted,
+            self._passthrough_chats,
         ):
             s.discard(oldest_key)
 
@@ -992,6 +994,41 @@ class Filter:
             if cur_ui_model:
                 self._last_ui_model[chat_key] = cur_ui_model
 
+            # Host-aware 1-on-1 passthrough: once host & UI model are locked on Turn 1, leave pure 1-on-1 chats untouched
+            if not getattr(self.valves, "allow_host_summon", True):
+                has_any_mention = any(
+                    "@" in self._extract_text(m.get("content"))
+                    for m in messages
+                    if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+                )
+                has_room_state = bool(
+                    self._room_guests.get(chat_key)
+                    or self._dismissed_guests.get(chat_key)
+                    or self._staged_speaker_queue.get(chat_key)
+                )
+                latest_u_txt = ""
+                for m in reversed(messages):
+                    if isinstance(m, dict) and m.get("role") == "user":
+                        latest_u_txt = self._extract_text(m.get("content")).strip()
+                        break
+                is_cmd = bool(
+                    re.match(
+                        r"^(?:[!/]who\b|(?:@?(?:[\"'][^\"']+[\"']|[A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+){0,3})\s+)?[!/]leave\b)",
+                        latest_u_txt,
+                        re.IGNORECASE,
+                    )
+                )
+                if (
+                    not has_any_mention
+                    and not has_room_state
+                    and not has_dropdown_guest
+                    and not ui_model_switched
+                    and not is_cmd
+                ):
+                    self._passthrough_chats.add(chat_key)
+                    return body
+                self._passthrough_chats.discard(chat_key)
+
             smap = self._speaker_by_text.setdefault(chat_key, {})
             dismissed = self._dismissed_guests.setdefault(chat_key, set())
             ever_entered = self._ever_entered.setdefault(chat_key, set())
@@ -1642,6 +1679,8 @@ class Filter:
             return event
         try:
             chat_key = self._get_chat_key(None, __user__, __metadata__)
+            if chat_key in self._passthrough_chats:
+                return event
 
             choices = event.get("choices")
             if not isinstance(choices, list) or not choices:
@@ -1759,6 +1798,9 @@ class Filter:
             return body
         try:
             chat_key = self._get_chat_key(body, __user__, __metadata__)
+            if chat_key in self._passthrough_chats:
+                self._passthrough_chats.discard(chat_key)
+                return body
 
             speaker = self._pending_mismatch.pop(chat_key, "")
             notice = self._room_notice.pop(chat_key, "")
