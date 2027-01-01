@@ -1,8 +1,8 @@
 """
 title: Regular Chat @Mention Speaker Tracker
 author: Custom
-version: 3.35.0
-description: End-to-end multi-agent room tracker for Open WebUI regular chats. Leaves 1-on-1 chats 100% untouched (including repeat_penalty) when allow_host_summon is off until @mention, /who, or !leave is used; defaults back to Host unless a guest is @mentioned, addressed by name, or selected in the UI dropdown; anchors each multi-agent turn to the active speaker so personas never bleed; and enforces a 1.16 repeat_penalty floor in active scenes.
+version: 3.36.0
+description: End-to-end multi-agent room tracker for Open WebUI regular chats. Leaves 1-on-1 chats 100% untouched (including repeat_penalty) when allow_host_summon is off until @mention, /who, or !leave is used; defaults back to Host unless a guest is @mentioned, addressed by name, or selected in the UI dropdown; prevents second-person 'You are <Other>' bio leakage in [ACTIVE ROOM CAST]; anchors each multi-agent turn to the active speaker; and enforces a 1.16 repeat_penalty floor in active scenes.
 """
 
 import re
@@ -1643,7 +1643,7 @@ class Filter:
         guests: set[str],
         user_name: str,
     ) -> str:
-        """Build a compact cast roster with brief character bios for active room participants."""
+        """Build a compact cast roster without injecting second-person 'You are <Other>' prompts for non-active speakers."""
         participants = [host_info.get("name", "Host")] + sorted(guests)
         lines = [f"- {user_name}: User in the room."]
         seen_low: set[str] = set()
@@ -1652,16 +1652,24 @@ class Filter:
                 continue
             seen_low.add(pname.lower())
             is_host = pname.lower() == (host_info.get("name") or "").lower()
-            info = host_info if is_host else await self._resolve_model_info(pname)
-            bio = self._extract_persona_bio(info.get("system") or "")
+            is_you = pname.lower() == active_name.lower()
             role_tag = " (host)" if is_host else ""
-            you_tag = " [YOU]" if pname.lower() == active_name.lower() else ""
-            if bio:
-                lines.append(f"- {pname}{role_tag}{you_tag}: {bio}")
+            if is_you:
+                info = host_info if is_host else await self._resolve_model_info(pname)
+                bio = self._extract_persona_bio(info.get("system") or "")
+                if bio:
+                    lines.append(f"- {pname}{role_tag} [YOU]: {bio}")
+                else:
+                    lines.append(
+                        f"- {pname}{role_tag} [YOU]: Active speaker in the room."
+                    )
             else:
-                lines.append(
-                    f"- {pname}{role_tag}{you_tag}: Active participant in the room."
+                role_desc = (
+                    "Host in the room (do NOT speak or act for them)."
+                    if is_host
+                    else "Guest in the room (do NOT speak or act for them)."
                 )
+                lines.append(f"- {pname}{role_tag}: {role_desc}")
         return "[ACTIVE ROOM CAST]\n" + "\n".join(lines)
 
     def _is_bare_stage_cue(self, text: str) -> bool:
