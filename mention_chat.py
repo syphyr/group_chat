@@ -1,8 +1,8 @@
 """
 title: Regular Chat @Mention Speaker Tracker
 author: Custom
-version: 3.34.0
-description: End-to-end multi-agent room tracker for Open WebUI regular chats. Leaves 1-on-1 chats 100% untouched when allow_host_summon is off until @mention, /who, or !leave is used (while locking the initial host on Turn 1); skips background helper tasks, handles multimodal list content blocks (MiniCPM-V), enforces strict user/assistant alternation, honors UI dropdown switches back to the host, stabilizes system prompt length across turns to protect KV cache, and enforces a 1.16 repeat_penalty floor.
+version: 3.35.0
+description: End-to-end multi-agent room tracker for Open WebUI regular chats. Leaves 1-on-1 chats 100% untouched (including repeat_penalty) when allow_host_summon is off until @mention, /who, or !leave is used; defaults back to Host unless a guest is @mentioned, addressed by name, or selected in the UI dropdown; anchors each multi-agent turn to the active speaker so personas never bleed; and enforces a 1.16 repeat_penalty floor in active scenes.
 """
 
 import re
@@ -870,7 +870,6 @@ class Filter:
             if isinstance(__metadata__, dict):
                 __metadata__["_mention_chat_key"] = chat_key
 
-            self._enforce_repeat_penalty(body)
             self._pending_mismatch.pop(chat_key, None)
             self._room_notice.pop(chat_key, None)
             self._other_speakers_map.pop(chat_key, None)
@@ -994,7 +993,7 @@ class Filter:
             if cur_ui_model:
                 self._last_ui_model[chat_key] = cur_ui_model
 
-            # Host-aware 1-on-1 passthrough: once host & UI model are locked on Turn 1, leave pure 1-on-1 chats untouched
+            # Host-aware 1-on-1 passthrough: once host & UI model are locked on Turn 1, leave pure 1-on-1 chats 100% untouched
             if not getattr(self.valves, "allow_host_summon", True):
                 has_any_mention = any(
                     "@" in self._extract_text(m.get("content"))
@@ -1028,6 +1027,8 @@ class Filter:
                     self._passthrough_chats.add(chat_key)
                     return body
                 self._passthrough_chats.discard(chat_key)
+
+            self._enforce_repeat_penalty(body)
 
             smap = self._speaker_by_text.setdefault(chat_key, {})
             dismissed = self._dismissed_guests.setdefault(chat_key, set())
@@ -1373,7 +1374,6 @@ class Filter:
                 if ui_model_switched and cur_ui_model == host_id:
                     route_target = host_info
                 else:
-                    last_sp = self._last_turn_speaker.get(chat_key, "")
                     addressed_guest = next(
                         (
                             g
@@ -1384,11 +1384,8 @@ class Filter:
                         ),
                         "",
                     )
-                    chosen_guest = addressed_guest or (
-                        last_sp if last_sp in active_guests else ""
-                    )
-                    if chosen_guest:
-                        route_target = await self._resolve_model_info(chosen_guest)
+                    if addressed_guest:
+                        route_target = await self._resolve_model_info(addressed_guest)
 
             active_name = route_target.get("name") or host_name
             active_id = route_target.get("id") or host_id
@@ -1573,19 +1570,24 @@ class Filter:
                     spaced_messages.append(rm)
                 rebuilt_convo = spaced_messages
 
-            if (
-                is_guest_turn
-                and active_guests
-                and active_name.strip().lower()
-                not in {s.strip().lower() for s in asst_speakers}
-            ):
+            if active_guests:
+                is_first_guest_entry = (
+                    is_guest_turn
+                    and active_name.strip().lower()
+                    not in {s.strip().lower() for s in asst_speakers}
+                )
                 for i in range(len(rebuilt_convo) - 1, -1, -1):
                     if rebuilt_convo[i].get("role") == "user":
                         cur_u = self._extract_text(rebuilt_convo[i].get("content"))
-                        unspoken_guard = f"\n\n*(You, {active_name}, have just joined the room. Respond directly in character as {active_name}.)*"
-                        if unspoken_guard not in cur_u:
+                        if is_first_guest_entry:
+                            speaker_anchor = f"\n\n*(You, {active_name}, have just joined the room. Respond ONLY in character as {active_name}.)*"
+                        else:
+                            speaker_anchor = (
+                                f"\n\n*(Respond ONLY in character as {active_name}.)*"
+                            )
+                        if speaker_anchor not in cur_u:
                             self._set_text(
-                                rebuilt_convo[i], f"{cur_u}{unspoken_guard}".strip()
+                                rebuilt_convo[i], f"{cur_u}{speaker_anchor}".strip()
                             )
                         break
 
