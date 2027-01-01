@@ -1,7 +1,7 @@
 """
 title: Regular Chat @Mention Speaker Tracker
 author: Custom
-version: 3.37.0
+version: 3.41.0
 description: End-to-end multi-agent room tracker for Open WebUI regular chats. Leaves 1-on-1 chats 100% untouched (including repeat_penalty) when allow_host_summon is off until @mention, /who, or !leave is used; defaults back to Host unless a guest is @mentioned, addressed by name, or selected in the UI dropdown; prevents second-person 'You are <Other>' bio leakage in [ACTIVE ROOM CAST]; anchors each multi-agent turn to the active speaker; and enforces a 1.16 repeat_penalty floor in active scenes.
 """
 
@@ -980,7 +980,7 @@ class Filter:
 
             dropdown_guest_info: Optional[dict] = None
             has_dropdown_guest = False
-            if ui_model_switched or not prev_ui_model:
+            if ui_model_switched:
                 for cand_mid in (body_model_id, meta_model_id):
                     if not cand_mid or cand_mid == host_id:
                         continue
@@ -994,23 +994,21 @@ class Filter:
                         has_dropdown_guest = True
                         break
 
-            # Host-aware 1-on-1 passthrough: once host & UI model are locked on Turn 1, leave pure 1-on-1 chats 100% untouched
+            # Host-aware 1-on-1 passthrough: leave 1-on-1 chats 100% untouched initially AND once all guests have left
             if not getattr(self.valves, "allow_host_summon", True):
-                has_any_mention = any(
-                    "@" in self._extract_text(m.get("content"))
-                    for m in messages
-                    if isinstance(m, dict) and m.get("role") in ("user", "assistant")
-                )
-                has_room_state = bool(
-                    self._room_guests.get(chat_key)
-                    or self._dismissed_guests.get(chat_key)
-                    or self._staged_speaker_queue.get(chat_key)
-                )
                 latest_u_txt = ""
                 for m in reversed(messages):
                     if isinstance(m, dict) and m.get("role") == "user":
                         latest_u_txt = self._extract_text(m.get("content")).strip()
                         break
+                has_latest_mention = bool(
+                    "@" in latest_u_txt
+                    and await self._find_all_mentioned_models(latest_u_txt)
+                )
+                has_room_state = bool(
+                    self._room_guests.get(chat_key)
+                    or self._staged_speaker_queue.get(chat_key)
+                )
                 is_cmd = bool(
                     re.match(
                         r"^(?:[!/]who\b|(?:@?(?:[\"'][^\"']+[\"']|[A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+){0,3})\s+)?[!/]leave\b)",
@@ -1019,10 +1017,9 @@ class Filter:
                     )
                 )
                 if (
-                    not has_any_mention
+                    not has_latest_mention
                     and not has_room_state
                     and not has_dropdown_guest
-                    and not ui_model_switched
                     and not is_cmd
                 ):
                     self._passthrough_chats.add(chat_key)
@@ -1562,6 +1559,18 @@ class Filter:
                         rebuilt_convo.append(item)
 
             if active_guests:
+                other_chars = [
+                    n
+                    for n in ([host_name] + sorted(active_guests))
+                    if n.strip().lower() != active_low
+                ]
+                others_str = (
+                    ", ".join(other_chars) if other_chars else "other characters"
+                )
+                pronoun_rule = (
+                    f" Second-person 'you'/'your' refers EXCLUSIVELY to {user_name}; "
+                    f"never address {others_str} as 'you'—refer to {others_str} in third person by name."
+                )
                 is_first_guest_entry = (
                     is_guest_turn
                     and active_name.strip().lower()
@@ -1571,11 +1580,12 @@ class Filter:
                     if rebuilt_convo[i].get("role") == "user":
                         cur_u = self._extract_text(rebuilt_convo[i].get("content"))
                         if is_first_guest_entry:
-                            speaker_anchor = f"\n\n*(You, {active_name}, have just joined the room. Respond ONLY in character as {active_name}.)*"
-                        else:
                             speaker_anchor = (
-                                f"\n\n*(Respond ONLY in character as {active_name}.)*"
+                                f"\n\n*(You, {active_name}, have just joined the room. "
+                                f"Respond ONLY in character as {active_name}.{pronoun_rule})*"
                             )
+                        else:
+                            speaker_anchor = f"\n\n*(Respond ONLY in character as {active_name}.{pronoun_rule})*"
                         if speaker_anchor not in cur_u:
                             self._set_text(
                                 rebuilt_convo[i], f"{cur_u}{speaker_anchor}".strip()
