@@ -1,7 +1,7 @@
 """
 title: Regular Chat @Mention Speaker Tracker
 author: Custom
-version: 3.36.0
+version: 3.37.0
 description: End-to-end multi-agent room tracker for Open WebUI regular chats. Leaves 1-on-1 chats 100% untouched (including repeat_penalty) when allow_host_summon is off until @mention, /who, or !leave is used; defaults back to Host unless a guest is @mentioned, addressed by name, or selected in the UI dropdown; prevents second-person 'You are <Other>' bio leakage in [ACTIVE ROOM CAST]; anchors each multi-agent turn to the active speaker; and enforces a 1.16 repeat_penalty floor in active scenes.
 """
 
@@ -970,21 +970,6 @@ class Filter:
             host_name = host_info["name"] or "Assistant"
             host_low = host_name.strip().lower()
 
-            dropdown_guest_info: Optional[dict] = None
-            has_dropdown_guest = False
-            for cand_mid in (body_model_id, meta_model_id):
-                if not cand_mid or cand_mid == host_id:
-                    continue
-                c_info = await self._resolve_model_info(cand_mid)
-                if (
-                    c_info.get("name")
-                    and c_info["name"].strip().lower() != host_low
-                    and not self._is_raw_base_model(c_info["name"], c_info)
-                ):
-                    dropdown_guest_info = c_info
-                    has_dropdown_guest = True
-                    break
-
             cur_ui_model = body_model_id or meta_model_id
             prev_ui_model = self._last_ui_model.get(chat_key, "")
             ui_model_switched = bool(
@@ -992,6 +977,22 @@ class Filter:
             )
             if cur_ui_model:
                 self._last_ui_model[chat_key] = cur_ui_model
+
+            dropdown_guest_info: Optional[dict] = None
+            has_dropdown_guest = False
+            if ui_model_switched or not prev_ui_model:
+                for cand_mid in (body_model_id, meta_model_id):
+                    if not cand_mid or cand_mid == host_id:
+                        continue
+                    c_info = await self._resolve_model_info(cand_mid)
+                    if (
+                        c_info.get("name")
+                        and c_info["name"].strip().lower() != host_low
+                        and not self._is_raw_base_model(c_info["name"], c_info)
+                    ):
+                        dropdown_guest_info = c_info
+                        has_dropdown_guest = True
+                        break
 
             # Host-aware 1-on-1 passthrough: once host & UI model are locked on Turn 1, leave pure 1-on-1 chats 100% untouched
             if not getattr(self.valves, "allow_host_summon", True):
@@ -1393,7 +1394,7 @@ class Filter:
             is_guest_turn = active_low != host_low
 
             self._active_speaker[chat_key] = active_name
-            if is_guest_turn:
+            if active_guests or is_guest_turn:
                 self._pending_mismatch[chat_key] = active_name
             else:
                 self._pending_mismatch.pop(chat_key, None)
@@ -1548,27 +1549,17 @@ class Filter:
                     if active_guests and clean_a:
                         if self._is_bare_stage_cue(clean_a):
                             clean_a = f"{clean_a} ..."
-                        self._set_text(item, f"[{sp_lbl}]: {clean_a}")
-                    elif clean_a:
-                        self._set_text(item, clean_a)
-                    rebuilt_convo.append(item)
-
-            if active_guests and len(rebuilt_convo) > 1:
-                spaced_messages: list[dict] = []
-                for rm in rebuilt_convo:
-                    if (
-                        spaced_messages
-                        and spaced_messages[-1].get("role") == "assistant"
-                        and rm.get("role") == "assistant"
-                    ):
-                        spaced_messages.append(
-                            {
-                                "role": "user",
-                                "content": f"*({user_name} listens silently.)*",
-                            }
-                        )
-                    spaced_messages.append(rm)
-                rebuilt_convo = spaced_messages
+                        if sp_lbl.strip().lower() == active_low:
+                            self._set_text(item, clean_a)
+                            rebuilt_convo.append(item)
+                        else:
+                            rebuilt_convo.append(
+                                {"role": "user", "content": f"[{sp_lbl}]: {clean_a}"}
+                            )
+                    else:
+                        if clean_a:
+                            self._set_text(item, clean_a)
+                        rebuilt_convo.append(item)
 
             if active_guests:
                 is_first_guest_entry = (
